@@ -1,0 +1,46 @@
+# Release Keeper
+
+Paste a GitHub repo URL, pick the file(s) you want once, and it keeps the latest
+releases downloaded automatically: the last N stable releases plus the newest
+pre-release/nightly.
+
+## How it works
+
+1. **Add a repo** – paste `https://github.com/owner/repo`. The release list is fetched.
+2. **Pick once** – tick the file(s) you want from any release and press *Use selected as pattern*.
+   `tool-1.4.2-linux-amd64.tar.gz` becomes `tool-*-linux-amd64.tar.gz`. You can edit patterns by hand.
+3. **It takes over** – every `POLL_MINUTES` (default 60) it checks for new releases, downloads files
+   matching the patterns, and prunes releases outside your retention (default: 3 stable + 1 pre-release).
+   Rolling nightlies (same tag, re-uploaded assets) are re-downloaded when the asset changes.
+
+Nothing is downloaded until a pattern is set. If a repo changes its naming and nothing matches,
+the new release shows no "downloaded" chip, so edit the pattern.
+
+Files are stored as `data/downloads/<owner>/<repo>/<tag>/<file>`, with convenience symlinks
+`latest` (newest stable) and `prerelease` (newest pre-release) in each repo folder, served at
+`/files/<owner>/<repo>/latest/<file>`. That makes stable URLs for scripts, e.g.
+`curl -O http://host:8080/files/owner/repo/latest/tool-linux-amd64.tar.gz`.
+
+## Deploy on Proxmox (Debian LXC + Docker)
+
+1. Create a Debian 12 LXC. Under *Options → Features* enable **nesting** (and **keyctl**) so Docker works.
+2. Inside it, install Docker: `curl -fsSL https://get.docker.com | sh`
+3. Copy this folder in, then:
+
+```bash
+cd release-keeper
+echo "GITHUB_TOKEN=ghp_yourtoken" > .env   # optional, raises API limit 60 -> 5000/hour
+docker compose up -d --build
+```
+
+4. Open `http://<lxc-ip>:8080`.
+
+To store downloads on bulk storage, bind-mount a host/NAS path into the LXC and change
+`./data:/data` in `docker-compose.yml`.
+
+## Notes
+
+- **No login.** Keep it on your LAN or behind a reverse proxy with auth.
+- Public repos only (downloads use the public asset URLs).
+- `GITHUB_API` env var overrides the API base URL (GitHub Enterprise, testing).
+- Tests: `pip install pytest && pytest`

@@ -1,0 +1,173 @@
+import shutil
+import threading
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, Form, HTTPException, Request
+from fastapi.responses import RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+
+from . import db, github, patterns, sync
+
+BASE = Path(__file__).parent
+stop_event = threading.Event()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    db.init()
+    t = threading.Thread(target=sync.poll_loop, args=(stop_event,), daemon=True)
+    t.start()
+    yield
+    stop_event.set()
+
+
+app = FastAPI(title="Release Keeper", lifespan=lifespan)
+db.DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/files", StaticFiles(directory=db.DOWNLOAD_DIR), name="files")
+templates = Jinja2Templates(directory=BASE / "templates")
+
+
+def _size(n):
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def _day(s):
+    return (s or "")[:10]
+
+
+templates.env.filters["size"] = _size
+templates.env.filters["day"] = _day
+
+
+def _go(url: str):
+    return RedirectResponse(url, status_code=303)
+
+
+def _repo_or_404(c, repo_id: int):
+    repo = c.execute("SELECT * FROM repos WHERE id=?", (repo_id,)).fetchone()
+    if repo is None:
+        raise HTTPException(404, "Unknown repo")
+    return repo
+
+
+@app.get("/")
+def index(request: Request, error: str = ""):
+    with db.connect() as c:
+        repos = []
+        for r in c.execute("SELECT * FROM repos ORDER BY owner, name").fetchall():
+            rels = c.execute("SELECT * FROM releases WHERE repo_id=?", (r["id"],)).fetchall()
+            stable = max((x for x in rels if not x["prerelease"]),
+                         key=lambda x: x["published_at"] or "", default=None)
+            pre = max((x for x in rels if x["prerelease"]), key=lambda x: x["published_at"] or "", default=None)
+            n = c.execute(
+                """SELECT COUNT(*) n, COALESCE(SUM(size),0) s FROM assets
+                   WHERE local_path IS NOT NULL AND release_id IN (SELECT id FROM releases WHERE repo_id=?)""",
+                (r["id"],)).fetchone()
+            repos.append({**dict(r), "stable": stable, "pre": pre, "files": n["n"], "bytes": n["s"],
+                          "syncing": sync.is_pending(r["id"])})
+    return templates.TemplateResponse(request, "index.html", {"repos": repos, "error": error})
+
+
+@app.post("/repos")
+def add_repo(url: str = Form(...)):
+    try:
+        owner, name = github.parse_repo(url)
+    except github.GitHubError as e:
+        return _go(f"/?error={e}")
+    with db.connect() as c:
+        c.execute("INSERT OR IGNORE INTO repos (owner, name) VALUES (?, ?)", (owner, name))
+        repo = c.execute("SELECT id FROM repos WHERE owner=? AND name=?", (owner, name)).fetchone()
+    sync.schedule(repo["id"])
+    return _go(f"/repo/{repo['id']}")
+
+
+@app.get("/repo/{repo_id}")
+def repo_page(request: Request, repo_id: int):
+    with db.connect() as c:
+        repo = _repo_or_404(c, repo_id)
+        rels = c.execute(
+            "SELECT * FROM releases WHERE repo_id=? ORDER BY published_at DESC", (repo_id,)).fetchall()
+        assets = {}
+        for a in c.execute(
+                "SELECT a.* FROM assets a JOIN releases r ON r.id=a.release_id WHERE r.repo_id=? ORDER BY a.name",
+                (repo_id,)):
+            assets.setdefault(a["release_id"], []).append(a)
+    pats = patterns.parse(repo["patterns"])
+    keep = sync.keep_ids(rels, repo["keep_stable"], repo["keep_prerelease"])
+    rows = []
+    for r in rels:
+        rdir = sync.release_dir(repo["owner"], repo["name"], r["tag"])
+        items = []
+        for a in assets.get(r["id"], []):
+            matched = patterns.matches(pats, a["name"])
+            have = bool(a["local_path"]) and Path(a["local_path"]).exists()
+            link = f"/files/{rdir.relative_to(db.DOWNLOAD_DIR).as_posix()}/{sync._safe(a['name'])}" if have else None
+            if have:
+                state = "downloaded"
+            elif a["error"] and matched and r["id"] in keep:
+                state = "error"
+            elif matched and r["id"] in keep:
+                state = "queued"
+            elif matched:
+                state = "matched"
+            else:
+                state = ""
+            items.append({**dict(a), "matched": matched, "state": state, "link": link})
+        rows.append({**dict(r), "kept": r["id"] in keep, "assets": items})
+    return templates.TemplateResponse(request, "repo.html", {
+        "repo": repo, "releases": rows, "has_patterns": bool(pats), "syncing": sync.is_pending(repo_id)})
+
+
+@app.post("/repo/{repo_id}/settings")
+def save_settings(repo_id: int, patterns_text: str = Form(""), keep_stable: int = Form(3),
+                  keep_prerelease: int = Form(1), enabled: str = Form("")):
+    with db.connect() as c:
+        _repo_or_404(c, repo_id)
+        c.execute("UPDATE repos SET patterns=?, keep_stable=?, keep_prerelease=?, enabled=? WHERE id=?",
+                  ("\n".join(patterns.parse(patterns_text)), max(keep_stable, 0), max(keep_prerelease, 0),
+                   1 if enabled else 0, repo_id))
+    sync.schedule(repo_id)
+    return _go(f"/repo/{repo_id}")
+
+
+@app.post("/repo/{repo_id}/pick")
+async def pick(request: Request, repo_id: int):
+    form = await request.form()
+    ids = [int(x) for x in form.getlist("asset") if str(x).isdigit()]
+    if not ids:
+        return _go(f"/repo/{repo_id}")
+    with db.connect() as c:
+        _repo_or_404(c, repo_id)
+        q = ",".join("?" * len(ids))
+        picks = [(r["name"], r["tag"]) for r in c.execute(
+            f"""SELECT a.name, r.tag FROM assets a JOIN releases r ON r.id=a.release_id
+                WHERE r.repo_id=? AND a.id IN ({q})""", [repo_id, *ids])]
+        pats = patterns.infer_many(picks)
+        c.execute("UPDATE repos SET patterns=? WHERE id=?", ("\n".join(pats), repo_id))
+    sync.schedule(repo_id)
+    return _go(f"/repo/{repo_id}")
+
+
+@app.post("/repo/{repo_id}/sync")
+def sync_now(repo_id: int):
+    with db.connect() as c:
+        _repo_or_404(c, repo_id)
+        c.execute("UPDATE repos SET etag=NULL WHERE id=?", (repo_id,))
+    sync.schedule(repo_id)
+    return _go(f"/repo/{repo_id}")
+
+
+@app.post("/repo/{repo_id}/delete")
+def delete_repo(repo_id: int, delete_files: str = Form("")):
+    with db.connect() as c:
+        repo = _repo_or_404(c, repo_id)
+        c.execute("DELETE FROM repos WHERE id=?", (repo_id,))
+    if delete_files:
+        shutil.rmtree(db.DOWNLOAD_DIR / sync._safe(repo["owner"]) / sync._safe(repo["name"]), ignore_errors=True)
+    return _go("/")

@@ -1,0 +1,223 @@
+"""Poll GitHub, apply retention, download matching assets."""
+import logging
+import os
+import re
+import shutil
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+
+import httpx
+
+from . import db, github, patterns
+
+log = logging.getLogger("keeper")
+POLL_MINUTES = int(os.environ.get("POLL_MINUTES", "60"))
+
+_pool = ThreadPoolExecutor(max_workers=1)  # one sync at a time, keeps things simple
+_pending: set[int] = set()
+_pending_lock = threading.Lock()
+
+
+def _safe(s: str) -> str:
+    s = re.sub(r"[^\w.+\-]", "_", s).strip(".")
+    return s or "_"
+
+
+def release_dir(owner: str, name: str, tag: str) -> Path:
+    return db.DOWNLOAD_DIR / _safe(owner) / _safe(name) / _safe(tag)
+
+
+def keep_ids(releases, keep_stable: int, keep_pre: int) -> set[int]:
+    """releases: rows with id, prerelease, published_at. Newest N of each kind."""
+    ordered = sorted(releases, key=lambda r: r["published_at"] or "", reverse=True)
+    stable = [r["id"] for r in ordered if not r["prerelease"]][: max(keep_stable, 0)]
+    pre = [r["id"] for r in ordered if r["prerelease"]][: max(keep_pre, 0)]
+    return set(stable) | set(pre)
+
+
+def _now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def schedule(repo_id: int):
+    with _pending_lock:
+        if repo_id in _pending:
+            return
+        _pending.add(repo_id)
+    _pool.submit(_run, repo_id)
+
+
+def is_pending(repo_id: int) -> bool:
+    with _pending_lock:
+        return repo_id in _pending
+
+
+def _run(repo_id: int):
+    try:
+        sync_repo(repo_id)
+    except Exception:
+        log.exception("sync failed for repo %s", repo_id)
+    finally:
+        with _pending_lock:
+            _pending.discard(repo_id)
+
+
+def poll_loop(stop: threading.Event):
+    while not stop.is_set():
+        with db.connect() as c:
+            ids = [r["id"] for r in c.execute("SELECT id FROM repos WHERE enabled = 1")]
+        for i in ids:
+            schedule(i)
+        stop.wait(POLL_MINUTES * 60)
+
+
+def _store_releases(c, repo, fetched):
+    seen = set()
+    for r in fetched:
+        c.execute(
+            """INSERT INTO releases (repo_id, gh_id, tag, title, prerelease, published_at, body, html_url)
+               VALUES (?,?,?,?,?,?,?,?)
+               ON CONFLICT(repo_id, gh_id) DO UPDATE SET tag=excluded.tag, title=excluded.title,
+                 prerelease=excluded.prerelease, published_at=excluded.published_at,
+                 body=excluded.body, html_url=excluded.html_url""",
+            (repo["id"], r["id"], r["tag_name"], r.get("name"), int(r["prerelease"]),
+             r.get("published_at") or r.get("created_at"), r.get("body"), r.get("html_url")),
+        )
+        rel_id = c.execute("SELECT id FROM releases WHERE repo_id=? AND gh_id=?", (repo["id"], r["id"])).fetchone()["id"]
+        seen.add(r["id"])
+        names = []
+        for a in r.get("assets", []):
+            names.append(a["name"])
+            old = c.execute("SELECT * FROM assets WHERE release_id=? AND name=?", (rel_id, a["name"])).fetchone()
+            if old is None:
+                c.execute(
+                    "INSERT INTO assets (release_id, name, size, updated_at, url) VALUES (?,?,?,?,?)",
+                    (rel_id, a["name"], a["size"], a["updated_at"], a["browser_download_url"]),
+                )
+            else:
+                c.execute(
+                    "UPDATE assets SET size=?, updated_at=?, url=? WHERE id=?",
+                    (a["size"], a["updated_at"], a["browser_download_url"], old["id"]),
+                )
+        # assets removed upstream
+        for row in c.execute("SELECT id, name, local_path FROM assets WHERE release_id=?", (rel_id,)).fetchall():
+            if row["name"] not in names:
+                _rm(row["local_path"])
+                c.execute("DELETE FROM assets WHERE id=?", (row["id"],))
+    # Releases deleted upstream (only trustworthy when we saw the whole list).
+    if len(fetched) < 100:
+        for row in c.execute("SELECT id, gh_id, tag FROM releases WHERE repo_id=?", (repo["id"],)).fetchall():
+            if row["gh_id"] not in seen:
+                _rm_dir(release_dir(repo["owner"], repo["name"], row["tag"]))
+                c.execute("DELETE FROM releases WHERE id=?", (row["id"],))
+
+
+def _rm(path):
+    if path:
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _rm_dir(path: Path):
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _download(url: str, dest: Path, expected: int | None):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    try:
+        with httpx.stream("GET", url, follow_redirects=True, timeout=httpx.Timeout(30, read=120),
+                          headers={"User-Agent": "release-keeper"}) as r:
+            r.raise_for_status()
+            with open(part, "wb") as f:
+                for chunk in r.iter_bytes(1 << 20):
+                    f.write(chunk)
+        if expected is not None and part.stat().st_size != expected:
+            raise IOError(f"size mismatch: got {part.stat().st_size}, expected {expected}")
+        os.replace(part, dest)
+    finally:
+        part.unlink(missing_ok=True)
+
+
+def _update_links(repo, releases):
+    base = db.DOWNLOAD_DIR / _safe(repo["owner"]) / _safe(repo["name"])
+    base.mkdir(parents=True, exist_ok=True)
+    for link, want_pre in (("latest", False), ("prerelease", True)):
+        cands = sorted((r for r in releases if bool(r["prerelease"]) == want_pre and
+                        release_dir(repo["owner"], repo["name"], r["tag"]).is_dir()),
+                       key=lambda r: r["published_at"] or "", reverse=True)
+        p = base / link
+        if p.is_symlink() or p.exists():
+            p.unlink()
+        if cands:
+            p.symlink_to(_safe(cands[0]["tag"]))
+
+
+def sync_repo(repo_id: int):
+    with db.connect() as c:
+        repo = c.execute("SELECT * FROM repos WHERE id=?", (repo_id,)).fetchone()
+    if repo is None:
+        return
+    try:
+        fetched, etag = github.fetch_releases(repo["owner"], repo["name"], repo["etag"])
+        with db.connect() as c:
+            if fetched is not None:
+                _store_releases(c, repo, fetched)
+            c.execute("UPDATE repos SET etag=? WHERE id=?", (etag, repo_id))
+        _apply(repo_id)
+        err = None
+    except Exception as e:  # shown on the repo page
+        log.warning("sync %s/%s: %s", repo["owner"], repo["name"], e)
+        err = str(e)
+    with db.connect() as c:
+        c.execute("UPDATE repos SET last_checked=?, last_error=? WHERE id=?", (_now(), err, repo_id))
+
+
+def apply_now(repo_id: int):
+    _apply(repo_id)
+
+
+def _apply(repo_id: int):
+    """Retention + downloads from what's already in the DB."""
+    with db.connect() as c:
+        repo = c.execute("SELECT * FROM repos WHERE id=?", (repo_id,)).fetchone()
+        releases = c.execute("SELECT * FROM releases WHERE repo_id=?", (repo_id,)).fetchall()
+    keep = keep_ids(releases, repo["keep_stable"], repo["keep_prerelease"])
+    pats = patterns.parse(repo["patterns"])
+    errors = []
+
+    for rel in releases:
+        rdir = release_dir(repo["owner"], repo["name"], rel["tag"])
+        with db.connect() as c:
+            assets = c.execute("SELECT * FROM assets WHERE release_id=?", (rel["id"],)).fetchall()
+        if rel["id"] not in keep:
+            if rdir.exists():
+                _rm_dir(rdir)
+            with db.connect() as c:
+                c.execute("UPDATE assets SET local_path=NULL, dl_updated_at=NULL WHERE release_id=?", (rel["id"],))
+            continue
+        for a in assets:
+            wanted = patterns.matches(pats, a["name"])
+            have = a["local_path"] and Path(a["local_path"]).exists() and a["dl_updated_at"] == a["updated_at"]
+            if not wanted:
+                continue
+            if have:
+                continue
+            dest = rdir / _safe(a["name"])
+            try:
+                log.info("downloading %s/%s %s %s", repo["owner"], repo["name"], rel["tag"], a["name"])
+                _download(a["url"], dest, a["size"])
+                with db.connect() as c:
+                    c.execute("UPDATE assets SET local_path=?, dl_updated_at=?, error=NULL WHERE id=?",
+                              (str(dest), a["updated_at"], a["id"]))
+            except Exception as e:
+                errors.append(f"{a['name']}: {e}")
+                with db.connect() as c:
+                    c.execute("UPDATE assets SET error=? WHERE id=?", (str(e), a["id"]))
+    _update_links(repo, releases)
+    if errors:
+        raise RuntimeError("Download problems: " + "; ".join(errors[:3]))

@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="top"><div><h1>Release Keeper</h1><div class="muted">Mirrors the latest GitHub releases you choose.</div></div></div>
+
+{% if error %}<div class="banner bad">{{ error }}</div>{% endif %}
+
+<form class="card row" method="post" action="/repos">
+  <input class="grow" type="text" name="url" placeholder="https://github.com/owner/repo" required>
+  <button class="primary">Add repo</button>
+</form>
+
+<div class="card">
+  {% if not repos %}
+    <div class="muted">No repos yet. Paste a GitHub URL above to start.</div>
+  {% else %}
+  <table>
+    <tr><th>Repo</th><th>Latest stable</th><th>Latest pre-release</th><th>Stored</th><th>Status</th></tr>
+    {% for r in repos %}
+    <tr>
+      <td><a href="/repo/{{ r.id }}">{{ r.owner }}/{{ r.name }}</a></td>
+      <td>{% if r.stable %}{{ r.stable.tag }} <span class="muted">{{ r.stable.published_at|day }}</span>{% else %}–{% endif %}</td>
+      <td>{% if r.pre %}{{ r.pre.tag }} <span class="muted">{{ r.pre.published_at|day }}</span>{% else %}–{% endif %}</td>
+      <td>{{ r.files }} file{{ '' if r.files == 1 else 's' }}, {{ r.bytes|size }}</td>
+      <td>
+        {% if r.syncing %}<span class="chip warn">syncing…</span>
+        {% elif r.last_error %}<span class="chip bad" title="{{ r.last_error }}">error</span>
+        {% elif not r.patterns %}<span class="chip warn">pick assets</span>
+        {% else %}<span class="chip ok">ok</span> <span class="muted">{{ r.last_checked or '' }}</span>{% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% endif %}
+</div>
+{% endblock %}

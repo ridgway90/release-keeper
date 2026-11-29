@@ -1,0 +1,74 @@
+{% extends "base.html" %}
+{% block title %}{{ repo.owner }}/{{ repo.name }} · Release Keeper{% endblock %}
+{% block body %}
+<div class="top">
+  <div>
+    <div class="muted"><a href="/">← All repos</a></div>
+    <h1>{{ repo.owner }}/{{ repo.name }}</h1>
+    <div class="muted">
+      <a href="https://github.com/{{ repo.owner }}/{{ repo.name }}">on GitHub</a>
+      · last checked {{ repo.last_checked or 'never' }}
+      {% if syncing %}· <span class="chip warn">syncing… refresh in a moment</span>{% endif %}
+    </div>
+  </div>
+  <form method="post" action="/repo/{{ repo.id }}/sync"><button>Sync now</button></form>
+</div>
+
+{% if repo.last_error %}<div class="banner bad">{{ repo.last_error }}</div>{% endif %}
+{% if not has_patterns and releases %}
+  <div class="banner"><b>Next step:</b> tick the file(s) you want below (from any release), then press
+  <i>Use selected as pattern</i>. Future releases with the same file naming will be downloaded automatically.</div>
+{% endif %}
+
+<form class="card" method="post" action="/repo/{{ repo.id }}/settings">
+  <h2>Settings</h2>
+  <label class="muted">File name patterns (one per line, <code>*</code> = wildcard)</label>
+  <textarea name="patterns_text" placeholder="tool-*-linux-amd64.tar.gz">{{ repo.patterns }}</textarea>
+  <div class="row" style="margin-top:10px">
+    <label class="inline">Keep last <input type="number" name="keep_stable" min="0" value="{{ repo.keep_stable }}"> stable</label>
+    <label class="inline">and <input type="number" name="keep_prerelease" min="0" value="{{ repo.keep_prerelease }}"> pre-release / nightly</label>
+    <label class="inline"><input type="checkbox" name="enabled" value="1" {{ 'checked' if repo.enabled }}> auto-check</label>
+    <button class="primary">Save</button>
+  </div>
+</form>
+
+<form method="post" action="/repo/{{ repo.id }}/pick">
+  <div class="row" style="justify-content:space-between; margin-bottom:10px">
+    <h2 style="margin:0">Releases</h2>
+    <button class="primary">Use selected as pattern</button>
+  </div>
+  {% for r in releases %}
+  <details class="card rel {{ '' if r.kept else 'out' }}" {{ 'open' if loop.index <= 3 }}>
+    <summary>
+      <b>{{ r.tag }}</b>
+      {% if r.prerelease %}<span class="chip warn">pre-release</span>{% else %}<span class="chip">stable</span>{% endif %}
+      {% if r.kept %}<span class="chip ok">kept</span>{% else %}<span class="chip">outside retention</span>{% endif %}
+      <span class="muted">{{ r.published_at|day }}{% if r.title and r.title != r.tag %} · {{ r.title }}{% endif %}</span>
+    </summary>
+    {% for a in r.assets %}
+      <div class="asset {{ 'match' if a.matched }}">
+        <label class="inline"><input type="checkbox" name="asset" value="{{ a.id }}"> {{ a.name }}</label>
+        <span class="muted">{{ a.size|size }}</span>
+        {% if a.state == 'downloaded' %}<a class="chip ok" href="{{ a.link }}">downloaded ↓</a>
+        {% elif a.state == 'queued' %}<span class="chip warn">queued</span>
+        {% elif a.state == 'error' %}<span class="chip bad" title="{{ a.error }}">failed</span>
+        {% elif a.state == 'matched' %}<span class="chip">matches pattern</span>{% endif %}
+      </div>
+    {% else %}
+      <div class="muted">No assets attached to this release.</div>
+    {% endfor %}
+    {% if r.body %}<details style="margin-top:8px"><summary class="muted">Release notes</summary><pre class="notes">{{ r.body }}</pre></details>{% endif %}
+    <div style="margin-top:6px"><a class="muted" href="{{ r.html_url }}">view on GitHub</a></div>
+  </details>
+  {% else %}
+    <div class="card muted">No releases found yet{% if syncing %} — still fetching{% endif %}.</div>
+  {% endfor %}
+</form>
+
+<form class="card" method="post" action="/repo/{{ repo.id }}/delete" onsubmit="return confirm('Remove this repo?')">
+  <div class="row">
+    <button class="danger">Remove repo</button>
+    <label class="inline muted"><input type="checkbox" name="delete_files" value="1"> also delete downloaded files</label>
+  </div>
+</form>
+{% endblock %}
