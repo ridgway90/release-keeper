@@ -1,0 +1,6 @@
+# Keep .git (the build reads the commit from it) but not data, which can be huge.
+data
+.env
+__pycache__
+.pytest_cache
+tests

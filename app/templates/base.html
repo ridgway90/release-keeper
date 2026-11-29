@@ -65,7 +65,7 @@
       var n = d.behind_by ? d.behind_by + ' new commit' + (d.behind_by > 1 ? 's' : '') : 'update';
       t = '⬆ update available (' + n + ', latest ' + d.latest + (d.message ? ': ' + d.message : '') + ') — run ./update.sh';
       el.className = 'update';
-    } else if (d.status === 'unknown') { t = 'latest on GitHub is ' + d.latest + ' (this build’s commit is unknown, so can’t compare)'; }
+    } else if (d.status === 'unknown') { t = 'latest on GitHub is ' + d.latest + ' — this build’s commit is unknown, so can’t compare. Rebuild with ./update.sh to fix.'; }
     else if (d.status === 'disabled') { t = 'update check off'; }
     else { t = 'update check failed — ' + (d.detail || 'unknown error'); el.className = 'err'; }
     el.textContent = t;

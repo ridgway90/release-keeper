@@ -277,3 +277,42 @@ def test_update_is_cached(upd, monkeypatch):
     monkeypatch.setattr(upd.forge.httpx, "get", lambda url, **kw: calls.append(url) or _resp(url, _compare("identical")))
     upd.get(force=True); upd.get(); upd.get()
     assert len(calls) == 1
+
+
+# ---------------------------------------------------------------- build stamp
+
+def _gitdir(tmp_path, head, loose=None, packed=None):
+    g = tmp_path / "git"
+    (g / "refs" / "heads").mkdir(parents=True)
+    (g / "HEAD").write_text(head + "\n")
+    if loose:
+        (g / "refs" / "heads" / "main").write_text(loose + "\n")
+    if packed:
+        (g / "packed-refs").write_text("# pack-refs with: peeled\n" + packed + "\n")
+    return g
+
+
+def test_stamp_loose_ref(tmp_path):
+    import stamp_commit
+    g = _gitdir(tmp_path, "ref: refs/heads/main", loose="a" * 40)
+    assert stamp_commit.resolve(str(g))[:7] == "aaaaaaa"
+
+
+def test_stamp_packed_ref(tmp_path):
+    import stamp_commit
+    g = _gitdir(tmp_path, "ref: refs/heads/main", packed=("b" * 40) + " refs/heads/main\n^" + "c" * 40)
+    assert stamp_commit.resolve(str(g))[:7] == "bbbbbbb"
+
+
+def test_stamp_detached_and_missing(tmp_path):
+    import stamp_commit
+    assert stamp_commit.resolve(str(_gitdir(tmp_path, "d" * 40)))[:7] == "ddddddd"
+    assert stamp_commit.resolve(str(_gitdir(tmp_path / "x", "ref: refs/heads/nope"))) == ""
+
+
+def test_version_reads_stamp_file(tmp_path, monkeypatch):
+    from app import version
+    monkeypatch.delenv("APP_COMMIT", raising=False)
+    monkeypatch.setattr(version, "HERE", tmp_path)
+    (tmp_path / "COMMIT").write_text("abc1234\n")
+    assert version._commit() == "abc1234"

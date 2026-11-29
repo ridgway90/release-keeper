@@ -11,6 +11,11 @@ def _commit() -> str:
     env = os.environ.get("APP_COMMIT", "").strip()
     if env and env != "unknown":
         return env
+    stamp = HERE / "COMMIT"  # written at Docker build time
+    if stamp.is_file():
+        val = stamp.read_text().strip()
+        if val and val != "unknown":
+            return val
     try:  # running from a git checkout (not inside Docker)
         out = subprocess.run(["git", "-C", str(HERE), "rev-parse", "--short", "HEAD"],
                              capture_output=True, text=True, timeout=5)
