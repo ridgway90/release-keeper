@@ -6,7 +6,7 @@
     <div class="muted"><a href="/">← All repos</a></div>
     <h1>{{ repo.owner }}/{{ repo.name }}</h1>
     <div class="muted">
-      <a href="https://github.com/{{ repo.owner }}/{{ repo.name }}">on GitHub</a>
+      <a href="{{ web }}">on {{ repo.base_url|host }}</a>
       · last checked {{ repo.last_checked or 'never' }}
       {% if syncing %}· <span class="chip warn">syncing… refresh in a moment</span>{% endif %}
     </div>

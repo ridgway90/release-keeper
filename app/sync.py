@@ -10,7 +10,9 @@ from pathlib import Path
 
 import httpx
 
-from . import db, github, patterns
+from urllib.parse import urlparse
+
+from . import db, forge, patterns
 
 log = logging.getLogger("keeper")
 POLL_MINUTES = int(os.environ.get("POLL_MINUTES", "60"))
@@ -25,8 +27,13 @@ def _safe(s: str) -> str:
     return s or "_"
 
 
-def release_dir(owner: str, name: str, tag: str) -> Path:
-    return db.DOWNLOAD_DIR / _safe(owner) / _safe(name) / _safe(tag)
+def repo_dir(repo) -> Path:
+    host = urlparse(repo["base_url"]).netloc
+    return db.DOWNLOAD_DIR / _safe(host) / _safe(repo["owner"]) / _safe(repo["name"])
+
+
+def release_dir(repo, tag: str) -> Path:
+    return repo_dir(repo) / _safe(tag)
 
 
 def keep_ids(releases, keep_stable: int, keep_pre: int) -> set[int]:
@@ -73,7 +80,7 @@ def poll_loop(stop: threading.Event):
         stop.wait(POLL_MINUTES * 60)
 
 
-def _store_releases(c, repo, fetched):
+def _store_releases(c, repo, fetched, complete):
     seen = set()
     for r in fetched:
         c.execute(
@@ -107,10 +114,10 @@ def _store_releases(c, repo, fetched):
                 _rm(row["local_path"])
                 c.execute("DELETE FROM assets WHERE id=?", (row["id"],))
     # Releases deleted upstream (only trustworthy when we saw the whole list).
-    if len(fetched) < 100:
+    if complete:
         for row in c.execute("SELECT id, gh_id, tag FROM releases WHERE repo_id=?", (repo["id"],)).fetchall():
             if row["gh_id"] not in seen:
-                _rm_dir(release_dir(repo["owner"], repo["name"], row["tag"]))
+                _rm_dir(release_dir(repo, row["tag"]))
                 c.execute("DELETE FROM releases WHERE id=?", (row["id"],))
 
 
@@ -144,11 +151,11 @@ def _download(url: str, dest: Path, expected: int | None):
 
 
 def _update_links(repo, releases):
-    base = db.DOWNLOAD_DIR / _safe(repo["owner"]) / _safe(repo["name"])
+    base = repo_dir(repo)
     base.mkdir(parents=True, exist_ok=True)
     for link, want_pre in (("latest", False), ("prerelease", True)):
         cands = sorted((r for r in releases if bool(r["prerelease"]) == want_pre and
-                        release_dir(repo["owner"], repo["name"], r["tag"]).is_dir()),
+                        release_dir(repo, r["tag"]).is_dir()),
                        key=lambda r: r["published_at"] or "", reverse=True)
         p = base / link
         if p.is_symlink() or p.exists():
@@ -163,10 +170,10 @@ def sync_repo(repo_id: int):
     if repo is None:
         return
     try:
-        fetched, etag = github.fetch_releases(repo["owner"], repo["name"], repo["etag"])
+        fetched, etag, complete = forge.fetch_releases(repo, repo["etag"])
         with db.connect() as c:
             if fetched is not None:
-                _store_releases(c, repo, fetched)
+                _store_releases(c, repo, fetched, complete)
             c.execute("UPDATE repos SET etag=? WHERE id=?", (etag, repo_id))
         _apply(repo_id)
         err = None
@@ -191,7 +198,7 @@ def _apply(repo_id: int):
     errors = []
 
     for rel in releases:
-        rdir = release_dir(repo["owner"], repo["name"], rel["tag"])
+        rdir = release_dir(repo, rel["tag"])
         with db.connect() as c:
             assets = c.execute("SELECT * FROM assets WHERE release_id=?", (rel["id"],)).fetchall()
         if rel["id"] not in keep:

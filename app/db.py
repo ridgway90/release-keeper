@@ -10,6 +10,8 @@ DB_PATH = DATA_DIR / "keeper.db"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS repos (
   id INTEGER PRIMARY KEY,
+  base_url TEXT NOT NULL DEFAULT 'https://github.com',
+  kind TEXT NOT NULL DEFAULT 'github',
   owner TEXT NOT NULL,
   name TEXT NOT NULL,
   patterns TEXT NOT NULL DEFAULT '',
@@ -19,7 +21,7 @@ CREATE TABLE IF NOT EXISTS repos (
   etag TEXT,
   last_checked TEXT,
   last_error TEXT,
-  UNIQUE(owner, name)
+  UNIQUE(base_url, owner, name)
 );
 CREATE TABLE IF NOT EXISTS releases (
   id INTEGER PRIMARY KEY,
@@ -66,3 +68,9 @@ def init():
     with connect() as c:
         c.execute("PRAGMA journal_mode = WAL")
         c.executescript(SCHEMA)
+        # Upgrade databases created before multi-host support.
+        cols = {r["name"] for r in c.execute("PRAGMA table_info(repos)")}
+        if "base_url" not in cols:
+            c.execute("ALTER TABLE repos ADD COLUMN base_url TEXT NOT NULL DEFAULT 'https://github.com'")
+        if "kind" not in cols:
+            c.execute("ALTER TABLE repos ADD COLUMN kind TEXT NOT NULL DEFAULT 'github'")

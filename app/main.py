@@ -8,7 +8,9 @@ from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from . import db, github, patterns, sync
+from urllib.parse import urlencode, urlparse
+
+from . import db, forge, patterns, sync
 
 BASE = Path(__file__).parent
 stop_event = threading.Event()
@@ -45,6 +47,13 @@ templates.env.filters["size"] = _size
 templates.env.filters["day"] = _day
 
 
+def _host(base_url: str) -> str:
+    return urlparse(base_url).netloc
+
+
+templates.env.filters["host"] = _host
+
+
 def _go(url: str):
     return RedirectResponse(url, status_code=303)
 
@@ -77,12 +86,14 @@ def index(request: Request, error: str = ""):
 @app.post("/repos")
 def add_repo(url: str = Form(...)):
     try:
-        owner, name = github.parse_repo(url)
-    except github.GitHubError as e:
-        return _go(f"/?error={e}")
+        t = forge.resolve(url)
+    except forge.ForgeError as e:
+        return _go("/?" + urlencode({"error": str(e)}))
     with db.connect() as c:
-        c.execute("INSERT OR IGNORE INTO repos (owner, name) VALUES (?, ?)", (owner, name))
-        repo = c.execute("SELECT id FROM repos WHERE owner=? AND name=?", (owner, name)).fetchone()
+        c.execute("INSERT OR IGNORE INTO repos (base_url, kind, owner, name) VALUES (?,?,?,?)",
+                  (t.base_url, t.kind, t.owner, t.name))
+        repo = c.execute("SELECT id FROM repos WHERE base_url=? AND owner=? AND name=?",
+                         (t.base_url, t.owner, t.name)).fetchone()
     sync.schedule(repo["id"])
     return _go(f"/repo/{repo['id']}")
 
@@ -102,7 +113,7 @@ def repo_page(request: Request, repo_id: int):
     keep = sync.keep_ids(rels, repo["keep_stable"], repo["keep_prerelease"])
     rows = []
     for r in rels:
-        rdir = sync.release_dir(repo["owner"], repo["name"], r["tag"])
+        rdir = sync.release_dir(repo, r["tag"])
         items = []
         for a in assets.get(r["id"], []):
             matched = patterns.matches(pats, a["name"])
@@ -121,7 +132,7 @@ def repo_page(request: Request, repo_id: int):
             items.append({**dict(a), "matched": matched, "state": state, "link": link})
         rows.append({**dict(r), "kept": r["id"] in keep, "assets": items})
     return templates.TemplateResponse(request, "repo.html", {
-        "repo": repo, "releases": rows, "has_patterns": bool(pats), "syncing": sync.is_pending(repo_id)})
+        "repo": repo, "web": f"{repo['base_url']}/{repo['owner']}/{repo['name']}", "releases": rows, "has_patterns": bool(pats), "syncing": sync.is_pending(repo_id)})
 
 
 @app.post("/repo/{repo_id}/settings")
@@ -169,5 +180,5 @@ def delete_repo(repo_id: int, delete_files: str = Form("")):
         repo = _repo_or_404(c, repo_id)
         c.execute("DELETE FROM repos WHERE id=?", (repo_id,))
     if delete_files:
-        shutil.rmtree(db.DOWNLOAD_DIR / sync._safe(repo["owner"]) / sync._safe(repo["name"]), ignore_errors=True)
+        shutil.rmtree(sync.repo_dir(repo), ignore_errors=True)
     return _go("/")

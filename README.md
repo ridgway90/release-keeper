@@ -1,12 +1,26 @@
 # Release Keeper
 
-Paste a GitHub repo URL, pick the file(s) you want once, and it keeps the latest
+Paste a repo URL, pick the file(s) you want once, and it keeps the latest
 releases downloaded automatically: the last N stable releases plus the newest
 pre-release/nightly.
 
+## Supported sources
+
+Paste any of these into the *Add repo* box:
+
+| You paste | Example |
+|---|---|
+| GitHub repo | `https://github.com/owner/repo` or just `owner/repo` |
+| Forgejo / Gitea / Codeberg repo | `https://git.example.com/owner/repo` |
+| A normal download page | `https://example.com/download`. The page's `.../releases/download/...` and `.../releases/tag/...` links are used to find the repo behind it. |
+
+Forgejo/Gitea servers are detected automatically (via `/api/v1`). Long release lists are paged
+through (up to 500 releases), so stable releases buried behind many nightlies are still found.
+GitLab and pages with no release API are not supported yet.
+
 ## How it works
 
-1. **Add a repo** – paste `https://github.com/owner/repo`. The release list is fetched.
+1. **Add a repo** – paste a URL as above. The release list is fetched.
 2. **Pick once** – tick the file(s) you want from any release and press *Use selected as pattern*.
    `tool-1.4.2-linux-amd64.tar.gz` becomes `tool-*-linux-amd64.tar.gz`. You can edit patterns by hand.
 3. **It takes over** – every `POLL_MINUTES` (default 60) it checks for new releases, downloads files
@@ -16,10 +30,10 @@ pre-release/nightly.
 Nothing is downloaded until a pattern is set. If a repo changes its naming and nothing matches,
 the new release shows no "downloaded" chip, so edit the pattern.
 
-Files are stored as `data/downloads/<owner>/<repo>/<tag>/<file>`, with convenience symlinks
+Files are stored as `data/downloads/<host>/<owner>/<repo>/<tag>/<file>`, with convenience symlinks
 `latest` (newest stable) and `prerelease` (newest pre-release) in each repo folder, served at
-`/files/<owner>/<repo>/latest/<file>`. That makes stable URLs for scripts, e.g.
-`curl -O http://host:8080/files/owner/repo/latest/tool-linux-amd64.tar.gz`.
+`/files/<host>/<owner>/<repo>/latest/<file>`. That makes stable URLs for scripts, e.g.
+`curl -O http://host:8080/files/github.com/owner/repo/latest/tool-linux-amd64.tar.gz`.
 
 ## Deploy on Proxmox (Debian LXC + Docker)
 
@@ -41,6 +55,8 @@ To store downloads on bulk storage, bind-mount a host/NAS path into the LXC and 
 ## Notes
 
 - **No login.** Keep it on your LAN or behind a reverse proxy with auth.
-- Public repos only (downloads use the public asset URLs).
-- `GITHUB_API` env var overrides the API base URL (GitHub Enterprise, testing).
+- Public repos only (downloads use the public asset URLs). `GITHUB_TOKEN` is only ever sent to GitHub.
+- Pasting a download page makes the server fetch that URL, which is fine on a private network but another reason not to expose it publicly.
+- `GITHUB_API` env var overrides the GitHub API base URL (GitHub Enterprise, testing).
+- Upgrading from the first version: the database is migrated automatically, but download folders now include the host, so existing GitHub files are re-downloaded into `downloads/github.com/...`.
 - Tests: `pip install pytest && pytest`

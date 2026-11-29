@@ -2,6 +2,7 @@ import importlib
 import sys
 from pathlib import Path
 
+import httpx
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -53,7 +54,7 @@ def test_sync_downloads_and_prunes(env, monkeypatch):
     releases = [_release(i, f"v1.{i}.0", False, [f"tool-1.{i}.0-linux.tgz", f"tool-1.{i}.0-win.zip"])
                 for i in range(1, 6)]
     releases.append(_release(9, "nightly-9", True, ["tool-nightly-linux.tgz"]))
-    monkeypatch.setattr(sync.github, "fetch_releases", lambda o, n, e: (releases, "etag"))
+    monkeypatch.setattr(sync.forge, "fetch_releases", lambda r, e: (releases, "etag", True))
 
     def fake_dl(url, dest, expected):
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -65,7 +66,7 @@ def test_sync_downloads_and_prunes(env, monkeypatch):
                   "('o','r','tool-*-linux.tgz',2,1)")
     sync.sync_repo(1)
 
-    base = db.DOWNLOAD_DIR / "o" / "r"
+    base = db.DOWNLOAD_DIR / "github.com" / "o" / "r"
     kept = sorted(p.name for p in base.iterdir() if p.is_dir() or p.is_symlink())
     assert kept == ["latest", "nightly-9", "prerelease", "v1.4.0", "v1.5.0"]
     assert (base / "v1.5.0" / "tool-1.5.0-linux.tgz").exists()
@@ -84,7 +85,7 @@ def test_sync_downloads_and_prunes(env, monkeypatch):
 def test_rolling_nightly_redownloads_when_updated(env, monkeypatch):
     db, sync = env
     rel = _release(1, "nightly", True, ["app-linux.zip"])
-    monkeypatch.setattr(sync.github, "fetch_releases", lambda o, n, e: ([rel], None))
+    monkeypatch.setattr(sync.forge, "fetch_releases", lambda r, e: ([rel], None, True))
     calls = []
 
     def fake_dl(url, dest, expected):
@@ -102,10 +103,124 @@ def test_rolling_nightly_redownloads_when_updated(env, monkeypatch):
     assert len(calls) == 2
 
 
-def test_parse_repo():
-    from app import github
-    assert github.parse_repo("https://github.com/foo/bar.git") == ("foo", "bar")
-    assert github.parse_repo("https://github.com/foo/bar/releases/tag/v1") == ("foo", "bar")
-    assert github.parse_repo("foo/bar") == ("foo", "bar")
-    with pytest.raises(github.GitHubError):
-        github.parse_repo("nonsense")
+# ---------------------------------------------------------------- forge
+
+def _resp(url, data, status=200, text=None):
+    req = httpx.Request("GET", url)
+    if text is not None:
+        return httpx.Response(status, text=text, request=req)
+    return httpx.Response(status, json=data, request=req)
+
+
+def test_resolve_github_forms():
+    from app import forge
+    for text in ("foo/bar", "https://github.com/foo/bar.git", "github.com/foo/bar/releases/tag/v1"):
+        t = forge.resolve(text)
+        assert (t.base_url, t.owner, t.name, t.kind) == ("https://github.com", "foo", "bar", "github")
+    with pytest.raises(forge.ForgeError):
+        forge.resolve("https://github.com/foo")
+
+
+def test_resolve_forgejo_repo_url(monkeypatch):
+    from app import forge
+    seen = []
+
+    def fake_get(url, **kw):
+        seen.append(url)
+        return _resp(url, {"full_name": "O/R"})
+    monkeypatch.setattr(forge.httpx, "get", fake_get)
+    t = forge.resolve("https://git.example.com/O/R")
+    assert (t.base_url, t.owner, t.name, t.kind) == ("https://git.example.com", "O", "R", "gitea")
+    assert seen == ["https://git.example.com/api/v1/repos/O/R"]
+
+
+def test_resolve_download_page(monkeypatch):
+    from app import forge
+    page = """<a href="https://cdn.example.com/Org/App/releases/download/v1/App.exe">x</a>
+              <a href="https://cdn.example.com/Org/App/releases/download/v1/App.zip">y</a>
+              <a href="https://git.example.com/Org/App/releases/tag/v1">notes</a>"""
+
+    def fake_get(url, **kw):
+        if url == "https://site.example.com/download":
+            return _resp(url, None, text=page)
+        if url == "https://git.example.com/api/v1/repos/Org/App":
+            return _resp(url, {"full_name": "Org/App"})
+        return _resp(url, {}, status=404)  # the CDN host isn't a forge
+    monkeypatch.setattr(forge.httpx, "get", fake_get)
+    t = forge.resolve("https://site.example.com/download")
+    assert (t.base_url, t.owner, t.name, t.kind) == ("https://git.example.com", "Org", "App", "gitea")
+
+
+def test_resolve_prefers_canonical_host(monkeypatch):
+    from app import forge
+    monkeypatch.setattr(forge.httpx, "get", lambda url, **kw: _resp(
+        url, {"full_name": "O/R", "html_url": "https://git.example.com/O/R"}))
+    t = forge.resolve("https://cdn.example.com/O/R")
+    assert t.base_url == "https://git.example.com"
+
+
+def test_resolve_page_without_repo(monkeypatch):
+    from app import forge
+    monkeypatch.setattr(forge.httpx, "get", lambda url, **kw: _resp(url, None, text="<p>nothing</p>"))
+    with pytest.raises(forge.ForgeError):
+        forge.resolve("https://site.example.com/download")
+
+
+def test_gitea_pagination_and_normalisation(monkeypatch):
+    from app import forge
+
+    def rel(i, pre):
+        return {"id": i, "tag_name": f"t{i}", "name": f"t{i}", "prerelease": pre, "draft": False,
+                "published_at": None, "created_at": f"2026-01-01T00:00:{i % 60:02d}Z", "body": "", "html_url": "u",
+                "assets": [{"name": "a.zip", "size": 1, "updated_at": None, "created_at": "C",
+                            "browser_download_url": "http://x/a.zip"}]}
+    pages = {1: [rel(i, True) for i in range(50)], 2: [rel(100, False)]}
+    calls = []
+
+    def fake_get(url, params=None, **kw):
+        calls.append(params["page"])
+        return _resp(url, pages[params["page"]])
+    monkeypatch.setattr(forge.httpx, "get", fake_get)
+    rels, etag, complete = forge.fetch_releases(
+        {"base_url": "https://g.example", "kind": "gitea", "owner": "o", "name": "r"})
+    assert calls == [1, 2] and len(rels) == 51 and complete and etag is None
+    assert rels[-1]["prerelease"] is False and rels[-1]["published_at"]  # falls back to created_at
+    assert rels[0]["assets"][0]["updated_at"] == "C"  # null updated_at -> created_at
+
+
+def test_stable_found_on_later_page(env, monkeypatch):
+    """Regression: 50+ nightlies on page 1 must not hide older stable releases."""
+    db, sync = env
+    nightlies = [_release(i, f"nightly-{i}", True, [f"app-nightly-{i}.exe"]) for i in range(1, 29)]
+    stable = [_release(30 + i, f"v1.{i}.0", False, [f"app-v1.{i}.0.exe"]) for i in range(1, 3)]
+    monkeypatch.setattr(sync.forge, "fetch_releases", lambda r, e: (nightlies + stable, None, True))
+
+    def fake_dl(url, dest, expected):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"abc")
+    monkeypatch.setattr(sync, "_download", fake_dl)
+    with db.connect() as c:
+        c.execute("INSERT INTO repos (base_url, kind, owner, name, patterns) "
+                  "VALUES ('https://git.example.com','gitea','o','r','app-*.exe')")
+    sync.sync_repo(1)
+    base = db.DOWNLOAD_DIR / "git.example.com" / "o" / "r"
+    assert (base / "v1.2.0" / "app-v1.2.0.exe").exists() and (base / "v1.1.0").exists()
+    assert (base / "nightly-28" / "app-nightly-28.exe").exists()
+    assert (base / "latest").resolve().name == "v1.2.0"
+
+
+def test_db_upgrade_adds_columns(tmp_path, monkeypatch):
+    import sqlite3
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    con = sqlite3.connect(tmp_path / "keeper.db")
+    con.execute("CREATE TABLE repos (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, "
+                "patterns TEXT NOT NULL DEFAULT '', keep_stable INTEGER DEFAULT 3, keep_prerelease INTEGER DEFAULT 1, "
+                "enabled INTEGER DEFAULT 1, etag TEXT, last_checked TEXT, last_error TEXT)")
+    con.execute("INSERT INTO repos (owner, name) VALUES ('a','b')")
+    con.commit(); con.close()
+    sys.modules.pop("app.db", None)
+    db = importlib.import_module("app.db")
+    db.init()
+    with db.connect() as c:
+        row = c.execute("SELECT base_url, kind FROM repos").fetchone()
+    assert (row["base_url"], row["kind"]) == ("https://github.com", "github")
