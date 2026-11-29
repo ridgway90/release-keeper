@@ -1,6 +1,9 @@
 services:
   release-keeper:
-    build: .
+    build:
+      context: .
+      args:
+        APP_COMMIT: "${APP_COMMIT:-unknown}"
     restart: unless-stopped
     ports:
       - "8080:8080"
@@ -9,6 +12,8 @@ services:
       # A token with no scopes is enough for public repos.
       GITHUB_TOKEN: "${GITHUB_TOKEN:-}"
       POLL_MINUTES: "60"
+      # Footer update check. A private repo needs GITHUB_TOKEN with read access; set to 0 to disable.
+      UPDATE_CHECK: "1"
     volumes:
       # Point this at bulk storage (bind mount / NFS / SMB share) if you like.
       - ./data:/data

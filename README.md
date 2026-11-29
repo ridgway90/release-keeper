@@ -44,13 +44,27 @@ Files are stored as `data/downloads/<host>/<owner>/<repo>/<tag>/<file>`, with co
 ```bash
 cd release-keeper
 echo "GITHUB_TOKEN=ghp_yourtoken" > .env   # optional, raises API limit 60 -> 5000/hour
-docker compose up -d --build
+./update.sh   # or: docker compose up -d --build
 ```
 
 4. Open `http://<lxc-ip>:8080`.
 
 To store downloads on bulk storage, bind-mount a host/NAS path into the LXC and change
 `./data:/data` in `docker-compose.yml`.
+
+## Updating
+
+The page footer shows the version and build commit, and checks GitHub for newer code
+(cached for 6 hours; *check now* forces it). To update:
+
+```bash
+./update.sh
+```
+
+That pulls, rebuilds, and stamps the build with its commit so the footer can compare.
+Because this repo is private, the update check needs `GITHUB_TOKEN` set to a token that can read it
+(a fine-grained token with *Contents: read* on this repo is enough). Without one the footer says so.
+Set `UPDATE_CHECK=0` to switch the check off.
 
 ## Notes
 

@@ -43,7 +43,40 @@
   .rel summary { cursor:pointer; padding:4px 0; }
   label.inline { display:inline-flex; gap:6px; align-items:center; }
   pre.notes { white-space:pre-wrap; font-size:13px; background:var(--bg); padding:10px; border-radius:6px; max-height:240px; overflow:auto; }
+  footer { max-width:960px; margin:0 auto; padding:0 16px 32px; color:var(--muted); font-size:13px; }
+  footer a, footer button.linklike { color:var(--accent); background:none; border:0; padding:0; font:inherit; cursor:pointer; }
+  footer code { background:var(--chip); padding:1px 6px; border-radius:4px; }
+  #upd.update { color:var(--warn); font-weight:600; } #upd.ok { color:var(--ok); } #upd.err { color:var(--bad); }
 </style>
 </head>
-<body><main>{% block body %}{% endblock %}</main></body>
+<body><main>{% block body %}{% endblock %}</main>
+<footer>
+  Release Keeper v{{ app_version }} · build <code>{{ app_commit }}</code> ·
+  <span id="upd">checking for updates…</span>
+  <button class="linklike" id="upd-btn" type="button">check now</button>
+</footer>
+<script>
+(function () {
+  var el = document.getElementById('upd'), btn = document.getElementById('upd-btn');
+  function show(d) {
+    el.className = ''; var t = '';
+    if (d.status === 'current') { t = '✓ up to date'; el.className = 'ok'; }
+    else if (d.status === 'update') {
+      var n = d.behind_by ? d.behind_by + ' new commit' + (d.behind_by > 1 ? 's' : '') : 'update';
+      t = '⬆ update available (' + n + ', latest ' + d.latest + (d.message ? ': ' + d.message : '') + ') — run ./update.sh';
+      el.className = 'update';
+    } else if (d.status === 'unknown') { t = 'latest on GitHub is ' + d.latest + ' (this build’s commit is unknown, so can’t compare)'; }
+    else if (d.status === 'disabled') { t = 'update check off'; }
+    else { t = 'update check failed — ' + (d.detail || 'unknown error'); el.className = 'err'; }
+    el.textContent = t;
+  }
+  function run(force) {
+    el.className = ''; el.textContent = 'checking for updates…';
+    fetch('/api/update' + (force ? '?force=1' : '')).then(function (r) { return r.json(); }).then(show)
+      .catch(function () { el.textContent = 'update check failed'; el.className = 'err'; });
+  }
+  btn.addEventListener('click', function () { run(true); });
+  run(false);
+})();
+</script></body>
 </html>

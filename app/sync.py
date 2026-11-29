@@ -138,7 +138,7 @@ def _download(url: str, dest: Path, expected: int | None):
     part = dest.with_name(dest.name + ".part")
     try:
         with httpx.stream("GET", url, follow_redirects=True, timeout=httpx.Timeout(30, read=120),
-                          headers={"User-Agent": "release-keeper"}) as r:
+                          headers={"User-Agent": "release-keeper", "Accept-Encoding": "identity"}) as r:
             r.raise_for_status()
             with open(part, "wb") as f:
                 for chunk in r.iter_bytes(1 << 20):

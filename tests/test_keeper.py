@@ -224,3 +224,56 @@ def test_db_upgrade_adds_columns(tmp_path, monkeypatch):
     with db.connect() as c:
         row = c.execute("SELECT base_url, kind FROM repos").fetchone()
     assert (row["base_url"], row["kind"]) == ("https://github.com", "github")
+
+
+# ---------------------------------------------------------------- update check
+
+@pytest.fixture
+def upd(monkeypatch):
+    from app import updates, version
+    monkeypatch.setattr(updates, "ENABLED", True)
+    monkeypatch.setattr(version, "COMMIT", "abc1234")
+    updates._cache.update(at=0.0, result=None)
+    return updates
+
+
+def _compare(status, n=0):
+    return {"status": status, "ahead_by": n,
+            "commits": [{"sha": "f" * 40, "commit": {"message": "Newest thing\n\nbody"}}] if n else []}
+
+
+def test_update_current(upd, monkeypatch):
+    monkeypatch.setattr(upd.forge.httpx, "get", lambda url, **kw: _resp(url, _compare("identical")))
+    assert upd.get(force=True)["status"] == "current"
+
+
+def test_update_available(upd, monkeypatch):
+    monkeypatch.setattr(upd.forge.httpx, "get", lambda url, **kw: _resp(url, _compare("ahead", 2)))
+    r = upd.get(force=True)
+    assert (r["status"], r["behind_by"], r["latest"], r["message"]) == ("update", 2, "fffffff", "Newest thing")
+
+
+def test_update_locally_ahead_is_current(upd, monkeypatch):
+    monkeypatch.setattr(upd.forge.httpx, "get", lambda url, **kw: _resp(url, _compare("behind")))
+    assert upd.get(force=True)["status"] == "current"
+
+
+def test_update_private_repo_hint(upd, monkeypatch):
+    monkeypatch.setattr(upd.forge.httpx, "get", lambda url, **kw: _resp(url, {"message": "Not Found"}, status=404))
+    r = upd.get(force=True)
+    assert r["status"] == "error" and "GITHUB_TOKEN" in r["detail"]
+
+
+def test_update_unknown_commit_reports_latest(upd, monkeypatch):
+    monkeypatch.setattr(upd.version, "COMMIT", "unknown")
+    monkeypatch.setattr(upd.forge.httpx, "get", lambda url, **kw: _resp(
+        url, {"sha": "1234567890", "commit": {"message": "Hello"}}))
+    r = upd.get(force=True)
+    assert (r["status"], r["latest"]) == ("unknown", "1234567")
+
+
+def test_update_is_cached(upd, monkeypatch):
+    calls = []
+    monkeypatch.setattr(upd.forge.httpx, "get", lambda url, **kw: calls.append(url) or _resp(url, _compare("identical")))
+    upd.get(force=True); upd.get(); upd.get()
+    assert len(calls) == 1

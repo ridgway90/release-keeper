@@ -10,7 +10,7 @@ from fastapi.templating import Jinja2Templates
 
 from urllib.parse import urlencode, urlparse
 
-from . import db, forge, patterns, sync
+from . import db, forge, patterns, sync, updates, version
 
 BASE = Path(__file__).parent
 stop_event = threading.Event()
@@ -52,6 +52,8 @@ def _host(base_url: str) -> str:
 
 
 templates.env.filters["host"] = _host
+templates.env.globals["app_version"] = version.VERSION
+templates.env.globals["app_commit"] = version.COMMIT
 
 
 def _go(url: str):
@@ -63,6 +65,11 @@ def _repo_or_404(c, repo_id: int):
     if repo is None:
         raise HTTPException(404, "Unknown repo")
     return repo
+
+
+@app.get("/api/update")
+def update_status(force: int = 0):
+    return updates.get(force=bool(force))
 
 
 @app.get("/")

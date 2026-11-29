@@ -3,7 +3,8 @@ WORKDIR /srv
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY app app
-ENV DATA_DIR=/data PYTHONUNBUFFERED=1
+ARG APP_COMMIT=unknown
+ENV DATA_DIR=/data PYTHONUNBUFFERED=1 APP_COMMIT=$APP_COMMIT
 VOLUME /data
 EXPOSE 8080
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080"]
