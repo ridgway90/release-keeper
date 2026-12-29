@@ -481,6 +481,10 @@ def test_download_gives_up_after_three(env, monkeypatch, tmp_path):
     with pytest.raises(IOError):
         sync._download("http://x", tmp_path / "f", None)
     assert len(calls) == 3
+    calls.clear()
+    with pytest.raises(IOError):
+        sync._download("https://seed.example/raw/rad:z3U/archive/v1", tmp_path / "f", None)
+    assert len(calls) == 5  # Radicle archives get more tries
 
 
 def test_retry_cache_busts_radicle_archives_only(env, monkeypatch, tmp_path):

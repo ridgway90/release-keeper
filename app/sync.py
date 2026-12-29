@@ -181,7 +181,9 @@ def _bust(url: str, attempt: int) -> str:
     return url
 
 
-def _download(url: str, dest: Path, expected: int | None, attempts: int = 3):
+def _download(url: str, dest: Path, expected: int | None, attempts: int | None = None):
+    if attempts is None:  # Radicle seeds were seen to need ~6 tries for one archive
+        attempts = 5 if "/raw/rad:" in url else 3
     for i in range(attempts):
         try:
             return _download_once(_bust(url, i), dest, expected)
