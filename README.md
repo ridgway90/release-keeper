@@ -33,7 +33,10 @@ no Radicle software needed):
   source archive and build it yourself.
 
 Seed archives are generated on demand and sometimes come back truncated, so every Radicle archive is checked
-(fully read) before it is kept, retried a few times, and reported on the repo page if the seed keeps failing.
+(fully read) before it is kept. If the seed's copy is bad, the app builds the same archive itself: it fetches that
+tag/branch over git (HTTPS) and runs `git archive` (identical contents; verified against a seed's good copy).
+This needs `git`, which the Docker image includes; without it the app just retries the seed. If both fail,
+the error is shown on the repo page and retried at the next sync. Nothing corrupt is ever kept.
 Use the explorer URL so the app knows which seed to ask; a bare `rad:` id is looked up on `RADICLE_SEED`
 (default `seed.radicle.garden`).
 

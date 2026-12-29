@@ -482,6 +482,7 @@ def test_download_gives_up_after_three(env, monkeypatch, tmp_path):
         sync._download("http://x", tmp_path / "f", None)
     assert len(calls) == 3
     calls.clear()
+    monkeypatch.setattr(sync.shutil, "which", lambda name: None)
     with pytest.raises(IOError):
         sync._download("https://seed.example/raw/rad:z3U/archive/v1", tmp_path / "f", None)
     assert len(calls) == 5  # Radicle archives get more tries
@@ -497,6 +498,7 @@ def test_retry_cache_busts_radicle_archives_only(env, monkeypatch, tmp_path):
             raise IOError("incomplete")
     monkeypatch.setattr(sync, "_download_once", flaky)
     monkeypatch.setattr(sync.time, "sleep", lambda s: None)
+    monkeypatch.setattr(sync.shutil, "which", lambda name: None)  # no git: exercise the plain retry path
     rad = "https://seed.example/raw/rad:z3U/archive/v1"
     sync._download(rad, tmp_path / "f", None)
     assert urls[0] == rad and urls[1].startswith(rad + "?cb=")  # first try is the plain URL
@@ -524,3 +526,94 @@ def test_failed_download_leaves_no_empty_dir_or_dangling_latest(env, monkeypatch
     assert not (base / "v1").exists() and not (base / "latest").exists()
     with db.connect() as c:
         assert "corrupt" in c.execute("SELECT last_error FROM repos").fetchone()[0]
+
+
+# ---------------------------------------------------------------- git fallback
+
+@pytest.fixture
+def gitrepo(tmp_path):
+    import shutil as _sh, subprocess
+    if not _sh.which("git"):
+        pytest.skip("git not installed")
+    r = tmp_path / "repo"
+    r.mkdir()
+
+    def git(*a):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main", *a],
+                       cwd=r, check=True, capture_output=True)
+    git("init", "-q")
+    (r / "hello.txt").write_text("v1\n")
+    git("add", "."); git("commit", "-q", "-m", "one"); git("tag", "-a", "v1", "-m", "release one")
+    (r / "hello.txt").write_text("v2\n")
+    (r / "new.txt").write_text("x\n")
+    git("add", "."); git("commit", "-q", "-m", "two")
+    return r
+
+
+def _read_tar(path):
+    import tarfile
+    with tarfile.open(path) as t:
+        return {m.name: t.extractfile(m).read() for m in t.getmembers() if m.isfile()}
+
+
+def test_git_archive_tag_and_branch(env, gitrepo, tmp_path):
+    _, sync = env
+    out = tmp_path / "out" / "proj-v1.tar.gz"
+    sync._git_archive(str(gitrepo), "v1", out)  # an annotated tag
+    assert _read_tar(out) == {"proj-v1/hello.txt": b"v1\n"}
+    snap = tmp_path / "out" / "proj-main.tar.gz"
+    sync._git_archive(str(gitrepo), "main", snap)  # a branch
+    assert _read_tar(snap) == {"proj-main/hello.txt": b"v2\n", "proj-main/new.txt": b"x\n"}
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["proj-main.tar.gz", "proj-v1.tar.gz"]  # no leftovers
+
+
+def test_git_archive_unknown_ref_and_option_lookalike(env, gitrepo, tmp_path):
+    _, sync = env
+    for ref in ("nope", "--upload-pack=touch /tmp/pwned"):
+        with pytest.raises(OSError, match="couldn't fetch"):
+            sync._git_archive(str(gitrepo), ref, tmp_path / "o" / "x.tar.gz")
+    assert not (tmp_path / "o" / "x.tar.gz").exists()
+    assert not (tmp_path / "pwned").exists() and not __import__("os").path.exists("/tmp/pwned")
+
+
+def test_radicle_git_url_parsing(env):
+    _, sync = env
+    assert sync._radicle_git("https://oak.radicle.garden/raw/rad:z3ULD/archive/v2026.12.24.04") == \
+        ("https://oak.radicle.garden/z3ULD.git", "v2026.12.24.04")
+    assert sync._radicle_git("https://s.example/raw/rad:z3U/archive/release/1.0?cb=5") == \
+        ("https://s.example/z3U.git", "release/1.0")
+    assert sync._radicle_git("https://github.com/o/r/releases/download/v1/a.zip") is None
+
+
+def test_download_falls_back_to_git_after_bad_archive(env, monkeypatch, tmp_path):
+    _, sync = env
+    once, git = [], []
+    monkeypatch.setattr(sync, "_download_once", lambda *a: once.append(a[0]) or (_ for _ in ()).throw(IOError("truncated")))
+    monkeypatch.setattr(sync, "_git_archive", lambda gurl, ref, dest: git.append((gurl, ref)))
+    monkeypatch.setattr(sync.shutil, "which", lambda name: "/usr/bin/git")
+    monkeypatch.setattr(sync.time, "sleep", lambda s: None)
+    sync._download("https://seed.example/raw/rad:z3U/archive/v1", tmp_path / "f.tar.gz", None)
+    assert len(once) == 1 and git == [("https://seed.example/z3U.git", "v1")]  # no minute-long retries
+
+
+def test_failed_git_fallback_continues_normal_retries(env, monkeypatch, tmp_path):
+    _, sync = env
+    once = []
+    monkeypatch.setattr(sync, "_download_once", lambda *a: once.append(1) or (_ for _ in ()).throw(IOError("truncated")))
+    tried = []
+    monkeypatch.setattr(sync, "_git_archive", lambda *a: tried.append(1) or (_ for _ in ()).throw(OSError("no route")))
+    monkeypatch.setattr(sync.shutil, "which", lambda name: "/usr/bin/git")
+    monkeypatch.setattr(sync.time, "sleep", lambda s: None)
+    with pytest.raises(IOError):
+        sync._download("https://seed.example/raw/rad:z3U/archive/v1", tmp_path / "f.tar.gz", None)
+    assert len(once) == 5 and len(tried) == 1  # git tried once, then the usual retries
+
+
+def test_non_radicle_downloads_never_use_git(env, monkeypatch, tmp_path):
+    _, sync = env
+    monkeypatch.setattr(sync, "_download_once", lambda *a: (_ for _ in ()).throw(IOError("bad")))
+    monkeypatch.setattr(sync, "_git_archive", lambda *a: pytest.fail("git must not be used"))
+    monkeypatch.setattr(sync.shutil, "which", lambda name: "/usr/bin/git")
+    monkeypatch.setattr(sync.time, "sleep", lambda s: None)
+    with pytest.raises(IOError):
+        sync._download("https://github.com/o/r/releases/download/v1/a.zip", tmp_path / "a.zip", None)

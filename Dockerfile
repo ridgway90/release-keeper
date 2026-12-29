@@ -7,6 +7,9 @@ RUN if [ -n "$APP_COMMIT" ] && [ "$APP_COMMIT" != "unknown" ]; then echo "$APP_C
 
 # --- stage 2: the app
 FROM python:3.12-slim
+# git: used to build Radicle source archives when a seed serves a broken one
+RUN apt-get update && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /srv
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt

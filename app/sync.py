@@ -4,6 +4,8 @@ import logging
 import os
 import re
 import shutil
+import subprocess
+import tempfile
 import threading
 import time
 import zipfile
@@ -14,7 +16,7 @@ from pathlib import Path
 
 import httpx
 
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from . import db, forge, patterns
 
@@ -181,13 +183,67 @@ def _bust(url: str, attempt: int) -> str:
     return url
 
 
+def _radicle_git(url: str):
+    """(git url, ref) for a Radicle seed archive URL, else None."""
+    m = re.match(r"^(https?://[^/]+)/raw/rad:([A-Za-z0-9]+)/archive/([^?]+)", url)
+    return (f"{m.group(1)}/{m.group(2)}.git", unquote(m.group(3))) if m else None
+
+
+def _git_archive(git_url: str, ref: str, dest: Path, timeout: int = 600):
+    """Build dest (.tar.gz) from the repo itself: shallow-fetch the tag/branch over git and `git archive` it.
+    Slower to set up than a seed's ready-made archive but not subject to its truncation problem."""
+    git = shutil.which("git")
+    if not git:
+        raise OSError("git is not installed")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix=".gitfetch-", dir=dest.parent))
+    part = dest.with_name(dest.name + ".part")
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "http:https:file"}
+    prefix = re.sub(r"(\.tar\.gz|\.tgz)$", "", dest.name) + "/"
+
+    def run(*args):
+        try:
+            subprocess.run([git, *args], cwd=work, env=env, check=True, capture_output=True, timeout=timeout)
+        except subprocess.CalledProcessError as e:
+            tail = (e.stderr or b"").decode(errors="replace").strip().splitlines()[-1:] or [""]
+            raise OSError(f"git {args[0]} failed: {tail[0]}") from e
+        except subprocess.TimeoutExpired as e:
+            raise OSError(f"git {args[0]} timed out") from e
+
+    try:
+        run("init", "-q")
+        for full in (f"refs/tags/{ref}", f"refs/heads/{ref}"):  # full names: a ref can never act as an option
+            try:
+                run("fetch", "-q", "--depth", "1", git_url, full)
+                break
+            except OSError as e:
+                last = e
+        else:
+            raise OSError(f"couldn't fetch {ref!r} with git ({last})")
+        run("archive", "--format=tar.gz", f"--prefix={prefix}", "-o", str(part), "FETCH_HEAD")
+        _verify(part, dest.name)
+        os.replace(part, dest)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        part.unlink(missing_ok=True)
+
+
 def _download(url: str, dest: Path, expected: int | None, attempts: int | None = None):
     if attempts is None:  # Radicle seeds were seen to need ~6 tries for one archive
         attempts = 5 if "/raw/rad:" in url else 3
+    rad = _radicle_git(url)
     for i in range(attempts):
         try:
             return _download_once(_bust(url, i), dest, expected)
         except (OSError, httpx.TransportError) as e:  # truncated/corrupt/dropped: worth another go
+            if rad and i == 0 and shutil.which("git"):
+                # The seed's archive is the flaky part; build the same thing from git instead of waiting.
+                try:
+                    _git_archive(*rad, dest)
+                    log.info("%s: seed archive failed (%s); built it with git instead", dest.name, e)
+                    return
+                except (OSError, subprocess.SubprocessError) as ge:
+                    log.warning("%s: git fallback failed too: %s", dest.name, ge)
             if i == attempts - 1:
                 raise
             log.info("retrying %s after: %s", dest.name, e)
