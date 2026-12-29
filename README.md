@@ -12,11 +12,30 @@ Paste any of these into the *Add repo* box:
 |---|---|
 | GitHub repo | `https://github.com/owner/repo` or just `owner/repo` |
 | Forgejo / Gitea / Codeberg repo | `https://git.example.com/owner/repo` |
+| Radicle repo | `https://radicle.network/nodes/<seed>/rad:z3U…` (the explorer URL), or a bare `rad:z3U…` |
 | A normal download page | `https://example.com/download`. The page's `.../releases/download/...` and `.../releases/tag/...` links are used to find the repo behind it. |
 
-Forgejo/Gitea servers are detected automatically (via `/api/v1`). Long release lists are paged
+Radicle repos are described in [Radicle](#radicle) below. Forgejo/Gitea servers are detected automatically (via `/api/v1`). Long release lists are paged
 through (up to 500 releases), so stable releases buried behind many nightlies are still found.
 GitLab and pages with no release API are not supported yet.
+
+## Radicle
+
+Radicle has no GitHub-style releases, so a repo is mapped like this (all over plain HTTPS from a seed node,
+no Radicle software needed):
+
+- each **git tag** is a stable release with a **source archive** (`<name>-<tag>.tar.gz`);
+- the **default branch** is a rolling pre-release snapshot (`<name>-main.tar.gz`), re-downloaded when the branch moves;
+- build files a project lists as artifacts (the experimental `dev.radicle.artifact` objects, such as a `.exe`) are
+  shown with a **p2p only** label. They are offered over Radicle's iroh peer-to-peer network, not HTTP, so this app
+  cannot download them. Untagged builds are not listed.
+- It does **not compile** anything. Running a stranger's build scripts on your server is unsafe, so you get the
+  source archive and build it yourself.
+
+Seed archives are generated on demand and sometimes come back truncated, so every Radicle archive is checked
+(fully read) before it is kept, retried a few times, and reported on the repo page if the seed keeps failing.
+Use the explorer URL so the app knows which seed to ask; a bare `rad:` id is looked up on `RADICLE_SEED`
+(default `seed.radicle.garden`).
 
 ## How it works
 

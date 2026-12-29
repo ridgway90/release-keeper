@@ -105,8 +105,10 @@ def test_rolling_nightly_redownloads_when_updated(env, monkeypatch):
 
 # ---------------------------------------------------------------- forge
 
-def _resp(url, data, status=200, text=None):
+def _resp(url, data, status=200, text=None, content=None):
     req = httpx.Request("GET", url)
+    if content is not None:
+        return httpx.Response(status, content=content, request=req)
     if text is not None:
         return httpx.Response(status, text=text, request=req)
     return httpx.Response(status, json=data, request=req)
@@ -316,3 +318,205 @@ def test_version_reads_stamp_file(tmp_path, monkeypatch):
     monkeypatch.setattr(version, "HERE", tmp_path)
     (tmp_path / "COMMIT").write_text("abc1234\n")
     assert version._commit() == "abc1234"
+
+
+# ---------------------------------------------------------------- Radicle
+
+NID = "z3ULDktgDAGeQZNxJa1e6gfoNzFzt"
+HEAD, C1, C2, T1 = "a" * 40, "b" * 40, "c" * 40, "d" * 40
+
+
+def _pkt(b: bytes) -> bytes:
+    return b"%04x" % (len(b) + 4) + b
+
+
+def _advert() -> bytes:
+    lines = [f"{HEAD} HEAD\0multi_ack symref=HEAD:refs/heads/main\n",
+             f"{HEAD} refs/heads/main\n",
+             f"{T1} refs/tags/v1\n", f"{C1} refs/tags/v1^{{}}\n",  # annotated tag: peel to C1
+             f"{C2} refs/tags/v2\n",                                   # lightweight tag
+             f"{'e' * 40} refs/namespaces/z6Mkdelegate/refs/tags/other\n",  # someone's fork: ignored
+             f"{'f' * 40} refs/namespaces/z6Mkdelegate/refs/cobs/dev.radicle.artifact/1\n"]
+    return _pkt(b"# service=git-upload-pack\n") + b"0000" + b"".join(_pkt(x.encode()) for x in lines) + b"0000"
+
+
+def _rad_get(base="https://seed.example"):
+    times = {HEAD: 3000, C1: 1000, C2: 2000}
+    info = {"rid": f"rad:{NID}", "payloads": {"xyz.radicle.project": {
+        "data": {"name": "Darner", "defaultBranch": "main"}, "meta": {"head": HEAD}}}}
+    cob = [{"tagName": "v1", "artifacts": [
+                {"cid": "cid1", "name": "darner.exe", "metadata": {"sizeBytes": 50},
+                 "locations": [{"url": "radiroh://abc"}]},
+                {"cid": "cid2", "name": "extra.dll", "metadata": {"sizeBytes": 5}, "locations": []}]},
+           {"tagName": None, "artifacts": [{"cid": "cid3", "name": "dev.exe", "locations": []}]}]
+
+    def fake_get(url, params=None, **kw):
+        if url.endswith(f"/api/v1/repos/rad:{NID}"):
+            return _resp(url, info)
+        if url.endswith(f"/{NID}.git/info/refs"):
+            return _resp(url, None, content=_advert())
+        if url.endswith("/commits"):
+            return _resp(url, [{"committer": {"time": times[params["parent"]]}}])
+        if url.endswith("/releases"):
+            return _resp(url, cob)
+        return _resp(url, {}, status=404)
+    return fake_get
+
+
+def test_pkt_lines():
+    from app import forge
+    data = _advert()
+    got = [l.split(b"\0")[0].decode().strip() for l in forge._pkt_lines(data)]
+    assert got[0] == "# service=git-upload-pack" and f"{C2} refs/tags/v2" in got
+
+
+def test_resolve_radicle_forms(monkeypatch):
+    from app import forge
+    monkeypatch.setattr(forge.httpx, "get", _rad_get())
+    for text in (f"https://radicle.network/nodes/seed.example/rad%3A{NID}",
+                 f"https://app.radicle.xyz/nodes/seed.example/rad:{NID}/tree/main",
+                 f"https://seed.example/rad:{NID}"):
+        t = forge.resolve(text)
+        assert (t.base_url, t.owner, t.name, t.kind, t.title) == ("https://seed.example", "rad", NID, "radicle", "Darner")
+
+
+def test_resolve_bare_rid_uses_default_seed(monkeypatch):
+    from app import forge
+    seen = []
+    monkeypatch.setattr(forge, "DEFAULT_SEED", "default.seed")
+    monkeypatch.setattr(forge.httpx, "get", lambda url, **kw: seen.append(url) or _resp(url, {}, status=404))
+    with pytest.raises(forge.ForgeError, match="default.seed"):
+        forge.resolve(f"rad:{NID}")
+    assert seen == [f"https://default.seed/api/v1/repos/rad:{NID}"]
+
+
+def test_radicle_releases_mapping(monkeypatch):
+    from app import forge
+    forge._commit_time.clear()
+    monkeypatch.setattr(forge.httpx, "get", _rad_get())
+    repo = {"base_url": "https://seed.example", "kind": "radicle", "owner": "rad", "name": NID}
+    rels, etag, complete = forge.fetch_releases(repo)
+    assert complete and etag is None
+    by = {r["tag_name"]: r for r in rels}
+    assert set(by) == {"v1", "v2", "main"}  # namespaced tags and untagged COB releases are ignored
+    assert not by["v1"]["prerelease"] and by["main"]["prerelease"]
+    assert by["v1"]["published_at"] == "1970-01-01T00:16:40Z"  # peeled to C1 (t=1000), not the tag object
+    src = by["v1"]["assets"][0]
+    assert src["name"] == "darner-v1.tar.gz" and src["size"] is None and src["updated_at"] == C1
+    assert src["browser_download_url"] == f"https://seed.example/raw/rad:{NID}/archive/v1"
+    arts = {a["name"]: a for a in by["v1"]["assets"][1:]}
+    assert arts["darner.exe"]["browser_download_url"] == "radiroh://abc" and arts["darner.exe"]["size"] == 50
+    assert arts["extra.dll"]["browser_download_url"] == ""  # nobody published a location
+    snap = by["main"]["assets"][0]
+    assert snap["updated_at"] == HEAD and snap["name"] == "darner-main.tar.gz"  # re-fetched when the branch moves
+    assert len({r["id"] for r in rels}) == 3
+
+
+def test_sync_skips_p2p_assets(env, monkeypatch):
+    db, sync = env
+    forge_rels = [{"id": 1, "tag_name": "v1", "name": "v1", "prerelease": False, "draft": False,
+                   "published_at": "2026-01-01T00:00:00Z", "body": "", "html_url": "x", "assets": [
+                       {"name": "darner-v1.tar.gz", "size": None, "updated_at": "c",
+                        "browser_download_url": "https://seed.example/raw/x"},
+                       {"name": "darner.exe", "size": 5, "updated_at": "c1", "browser_download_url": "radiroh://abc"},
+                       {"name": "extra.dll", "size": 5, "updated_at": "c2", "browser_download_url": ""}]}]
+    monkeypatch.setattr(sync.forge, "fetch_releases", lambda r, e: (forge_rels, None, True))
+    got = []
+
+    def fake_dl(url, dest, expected):
+        got.append(url)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"x")
+    monkeypatch.setattr(sync, "_download", fake_dl)
+    with db.connect() as c:
+        c.execute("INSERT INTO repos (base_url, kind, owner, name, patterns) "
+                  "VALUES ('https://seed.example','radicle','rad','n','*')")
+    sync.sync_repo(1)
+    assert got == ["https://seed.example/raw/x"]
+    with db.connect() as c:
+        assert c.execute("SELECT last_error FROM repos").fetchone()[0] is None
+
+
+# ---------------------------------------------------------------- download safety
+
+def test_verify_rejects_truncated_gzip_and_zip(env, tmp_path):
+    import gzip, zipfile
+    _, sync = env
+    good = tmp_path / "a.tar.gz"
+    good.write_bytes(gzip.compress(b"x" * 200000))
+    sync._verify(good, "a.tar.gz")  # fine
+    bad = tmp_path / "b.tar.gz"
+    bad.write_bytes(good.read_bytes()[:-50])
+    with pytest.raises(IOError, match="incomplete or corrupt"):
+        sync._verify(bad, "b.tar.gz")
+    z = tmp_path / "c.zip"
+    with zipfile.ZipFile(z, "w") as f:
+        f.writestr("a.txt", "hello" * 1000)
+    sync._verify(z, "c.zip")
+    z.write_bytes(z.read_bytes()[:-30])
+    with pytest.raises(IOError):
+        sync._verify(z, "c.zip")
+    sync._verify(tmp_path / "missing.exe", "thing.exe")  # other types are not inspected
+
+
+def test_download_retries_then_succeeds(env, monkeypatch, tmp_path):
+    _, sync = env
+    calls = []
+
+    def flaky(url, dest, expected):
+        calls.append(1)
+        if len(calls) < 3:
+            raise IOError("incomplete")
+    monkeypatch.setattr(sync, "_download_once", flaky)
+    monkeypatch.setattr(sync.time, "sleep", lambda s: None)
+    sync._download("http://x", tmp_path / "f", None)
+    assert len(calls) == 3
+
+
+def test_download_gives_up_after_three(env, monkeypatch, tmp_path):
+    _, sync = env
+    calls = []
+    monkeypatch.setattr(sync, "_download_once", lambda *a: calls.append(1) or (_ for _ in ()).throw(IOError("bad")))
+    monkeypatch.setattr(sync.time, "sleep", lambda s: None)
+    with pytest.raises(IOError):
+        sync._download("http://x", tmp_path / "f", None)
+    assert len(calls) == 3
+
+
+def test_retry_cache_busts_radicle_archives_only(env, monkeypatch, tmp_path):
+    _, sync = env
+    urls = []
+
+    def flaky(url, dest, expected):
+        urls.append(url)
+        if len(urls) < 2:
+            raise IOError("incomplete")
+    monkeypatch.setattr(sync, "_download_once", flaky)
+    monkeypatch.setattr(sync.time, "sleep", lambda s: None)
+    rad = "https://seed.example/raw/rad:z3U/archive/v1"
+    sync._download(rad, tmp_path / "f", None)
+    assert urls[0] == rad and urls[1].startswith(rad + "?cb=")  # first try is the plain URL
+    urls.clear()
+    plain = "https://example.com/file.zip?sig=abc"
+    sync._download(plain, tmp_path / "g", None)
+    assert urls == [plain, plain]  # other hosts' URLs are never altered
+
+
+def test_failed_download_leaves_no_empty_dir_or_dangling_latest(env, monkeypatch):
+    db, sync = env
+    rels = [{"id": 1, "tag_name": "v1", "name": "v1", "prerelease": False, "draft": False,
+             "published_at": "2026-01-01T00:00:00Z", "body": "", "html_url": "x",
+             "assets": [{"name": "a.tar.gz", "size": None, "updated_at": "c", "browser_download_url": "http://x/a"}]}]
+    monkeypatch.setattr(sync.forge, "fetch_releases", lambda r, e: (rels, None, True))
+
+    def boom(url, dest, expected):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        raise IOError("corrupt")
+    monkeypatch.setattr(sync, "_download", boom)
+    with db.connect() as c:
+        c.execute("INSERT INTO repos (owner, name, patterns) VALUES ('o','r','*.tar.gz')")
+    sync.sync_repo(1)
+    base = db.DOWNLOAD_DIR / "github.com" / "o" / "r"
+    assert not (base / "v1").exists() and not (base / "latest").exists()
+    with db.connect() as c:
+        assert "corrupt" in c.execute("SELECT last_error FROM repos").fetchone()[0]

@@ -1,10 +1,10 @@
 {% extends "base.html" %}
-{% block title %}{{ repo.owner }}/{{ repo.name }} · Release Keeper{% endblock %}
+{% block title %}{{ repo_label(repo) }} · Release Keeper{% endblock %}
 {% block body %}
 <div class="top">
   <div>
     <div class="muted"><a href="/">← All repos</a></div>
-    <h1>{{ repo.owner }}/{{ repo.name }}</h1>
+    <h1>{{ repo_label(repo) }}</h1>
     <div class="muted">
       <a href="{{ web }}">on {{ repo.base_url|host }}</a>
       · last checked {{ repo.last_checked or 'never' }}
@@ -14,6 +14,15 @@
   <form method="post" action="/repo/{{ repo.id }}/sync"><button>Sync now</button></form>
 </div>
 
+{% if repo.kind == 'radicle' %}
+<div class="banner">
+  <b>Radicle repository</b> <span class="muted">rad:{{ repo.name }}</span><br>
+  Radicle has no GitHub-style releases, so: each <b>git tag</b> is a stable release with a source archive, and the
+  default branch is a rolling pre-release snapshot (re-downloaded when the branch moves). Build files that a project
+  lists as artifacts are shown as <span class="chip">p2p only</span>: they're only offered over Radicle's peer-to-peer
+  (iroh) network, which this app can't fetch.
+</div>
+{% endif %}
 {% if repo.last_error %}<div class="banner bad">{{ repo.last_error }}</div>{% endif %}
 {% if not has_patterns and releases %}
   <div class="banner"><b>Next step:</b> tick the file(s) you want below (from any release), then press
@@ -52,13 +61,14 @@
         {% if a.state == 'downloaded' %}<a class="chip ok" href="{{ a.link }}">downloaded ↓</a>
         {% elif a.state == 'queued' %}<span class="chip warn">queued</span>
         {% elif a.state == 'error' %}<span class="chip bad" title="{{ a.error }}">failed</span>
-        {% elif a.state == 'matched' %}<span class="chip">matches pattern</span>{% endif %}
+        {% elif a.state == 'matched' %}<span class="chip">matches pattern</span>
+        {% elif a.state == 'p2p' %}<span class="chip" title="Only available over Radicle's iroh peer-to-peer network, not HTTP">p2p only</span>{% endif %}
       </div>
     {% else %}
       <div class="muted">No assets attached to this release.</div>
     {% endfor %}
     {% if r.body %}<details style="margin-top:8px"><summary class="muted">Release notes</summary><pre class="notes">{{ r.body }}</pre></details>{% endif %}
-    <div style="margin-top:6px"><a class="muted" href="{{ r.html_url }}">view on GitHub</a></div>
+    <div style="margin-top:6px"><a class="muted" href="{{ r.html_url }}">view online</a></div>
   </details>
   {% else %}
     <div class="card muted">No releases found yet{% if syncing %} — still fetching{% endif %}.</div>

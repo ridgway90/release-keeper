@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS repos (
   id INTEGER PRIMARY KEY,
   base_url TEXT NOT NULL DEFAULT 'https://github.com',
   kind TEXT NOT NULL DEFAULT 'github',
+  title TEXT,
   owner TEXT NOT NULL,
   name TEXT NOT NULL,
   patterns TEXT NOT NULL DEFAULT '',
@@ -72,5 +73,7 @@ def init():
         cols = {r["name"] for r in c.execute("PRAGMA table_info(repos)")}
         if "base_url" not in cols:
             c.execute("ALTER TABLE repos ADD COLUMN base_url TEXT NOT NULL DEFAULT 'https://github.com'")
+        if "title" not in cols:
+            c.execute("ALTER TABLE repos ADD COLUMN title TEXT")
         if "kind" not in cols:
             c.execute("ALTER TABLE repos ADD COLUMN kind TEXT NOT NULL DEFAULT 'github'")

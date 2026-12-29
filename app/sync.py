@@ -1,9 +1,13 @@
 """Poll GitHub, apply retention, download matching assets."""
+import gzip
 import logging
 import os
 import re
 import shutil
 import threading
+import time
+import zipfile
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -133,7 +137,24 @@ def _rm_dir(path: Path):
     shutil.rmtree(path, ignore_errors=True)
 
 
-def _download(url: str, dest: Path, expected: int | None):
+def _verify(path: Path, name: str):
+    """Archives whose size we couldn't know in advance (e.g. Radicle builds them on request) must be
+    read through once, so a truncated one is never kept as if it were good."""
+    low = name.lower()
+    try:
+        if low.endswith((".tar.gz", ".tgz", ".gz")):
+            with gzip.open(path, "rb") as f:
+                while f.read(1 << 20):
+                    pass
+        elif low.endswith(".zip"):
+            with zipfile.ZipFile(path) as z:
+                if z.testzip() is not None:
+                    raise IOError("zip has a damaged member")
+    except (EOFError, OSError, zlib.error, zipfile.BadZipFile) as e:
+        raise IOError(f"the server sent an incomplete or corrupt archive ({e})") from e
+
+
+def _download_once(url: str, dest: Path, expected: int | None):
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
     try:
@@ -145,9 +166,34 @@ def _download(url: str, dest: Path, expected: int | None):
                     f.write(chunk)
         if expected is not None and part.stat().st_size != expected:
             raise IOError(f"size mismatch: got {part.stat().st_size}, expected {expected}")
+        if expected is None:
+            _verify(part, dest.name)
         os.replace(part, dest)
     finally:
         part.unlink(missing_ok=True)
+
+
+def _bust(url: str, attempt: int) -> str:
+    """Radicle seeds sit behind a cache that now and then keeps a half-generated archive for 10 minutes.
+    A throwaway query parameter on a retry skips that cached copy (the seed ignores unknown parameters)."""
+    if attempt and "/raw/rad:" in url:
+        return f"{url}{'&' if '?' in url else '?'}cb={int(time.time())}{attempt}"
+    return url
+
+
+def _download(url: str, dest: Path, expected: int | None, attempts: int = 3):
+    for i in range(attempts):
+        try:
+            return _download_once(_bust(url, i), dest, expected)
+        except (OSError, httpx.TransportError) as e:  # truncated/corrupt/dropped: worth another go
+            if i == attempts - 1:
+                raise
+            log.info("retrying %s after: %s", dest.name, e)
+            time.sleep(2 * (i + 1))
+
+
+def _has_files(d: Path) -> bool:
+    return d.is_dir() and any(p.is_file() and not p.name.endswith(".part") for p in d.iterdir())
 
 
 def _update_links(repo, releases):
@@ -155,7 +201,7 @@ def _update_links(repo, releases):
     base.mkdir(parents=True, exist_ok=True)
     for link, want_pre in (("latest", False), ("prerelease", True)):
         cands = sorted((r for r in releases if bool(r["prerelease"]) == want_pre and
-                        release_dir(repo, r["tag"]).is_dir()),
+                        _has_files(release_dir(repo, r["tag"]))),
                        key=lambda r: r["published_at"] or "", reverse=True)
         p = base / link
         if p.is_symlink() or p.exists():
@@ -212,8 +258,8 @@ def _apply(repo_id: int):
             have = a["local_path"] and Path(a["local_path"]).exists() and a["dl_updated_at"] == a["updated_at"]
             if not wanted:
                 continue
-            if have:
-                continue
+            if have or not a["url"].startswith(("http://", "https://")):
+                continue  # already stored, or only offered over p2p (e.g. Radicle iroh) — nothing to fetch
             dest = rdir / _safe(a["name"])
             try:
                 log.info("downloading %s/%s %s %s", repo["owner"], repo["name"], rel["tag"], a["name"])
@@ -225,6 +271,10 @@ def _apply(repo_id: int):
                 errors.append(f"{a['name']}: {e}")
                 with db.connect() as c:
                     c.execute("UPDATE assets SET error=? WHERE id=?", (str(e), a["id"]))
+    for rel in releases:  # a failed download can leave an empty folder behind
+        d = release_dir(repo, rel["tag"])
+        if d.is_dir() and not any(d.iterdir()):
+            d.rmdir()
     _update_links(repo, releases)
     if errors:
         raise RuntimeError("Download problems: " + "; ".join(errors[:3]))

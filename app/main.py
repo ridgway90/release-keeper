@@ -32,7 +32,9 @@ templates = Jinja2Templates(directory=BASE / "templates")
 
 
 def _size(n):
-    n = float(n or 0)
+    if not n:
+        return ""  # unknown (e.g. a Radicle source archive is built on request)
+    n = float(n)
     for unit in ("B", "KB", "MB", "GB"):
         if n < 1024 or unit == "GB":
             return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
@@ -43,6 +45,19 @@ def _day(s):
     return (s or "")[:10]
 
 
+def repo_label(repo) -> str:
+    if repo["kind"] == "radicle":
+        return repo["title"] or f"rad:{repo['name'][:8]}…"
+    return f"{repo['owner']}/{repo['name']}"
+
+
+def repo_web(repo) -> str:
+    if repo["kind"] == "radicle":
+        return f"{forge.RAD_EXPLORER}/nodes/{urlparse(repo['base_url']).netloc}/rad:{repo['name']}"
+    return f"{repo['base_url']}/{repo['owner']}/{repo['name']}"
+
+
+templates.env.globals["repo_label"] = repo_label
 templates.env.filters["size"] = _size
 templates.env.filters["day"] = _day
 
@@ -97,8 +112,8 @@ def add_repo(url: str = Form(...)):
     except forge.ForgeError as e:
         return _go("/?" + urlencode({"error": str(e)}))
     with db.connect() as c:
-        c.execute("INSERT OR IGNORE INTO repos (base_url, kind, owner, name) VALUES (?,?,?,?)",
-                  (t.base_url, t.kind, t.owner, t.name))
+        c.execute("INSERT OR IGNORE INTO repos (base_url, kind, owner, name, title) VALUES (?,?,?,?,?)",
+                  (t.base_url, t.kind, t.owner, t.name, t.title or None))
         repo = c.execute("SELECT id FROM repos WHERE base_url=? AND owner=? AND name=?",
                          (t.base_url, t.owner, t.name)).fetchone()
     sync.schedule(repo["id"])
@@ -128,6 +143,8 @@ def repo_page(request: Request, repo_id: int):
             link = f"/files/{rdir.relative_to(db.DOWNLOAD_DIR).as_posix()}/{sync._safe(a['name'])}" if have else None
             if have:
                 state = "downloaded"
+            elif not a["url"].startswith(("http://", "https://")):
+                state = "p2p"  # only offered over a peer-to-peer network; this app can't fetch it
             elif a["error"] and matched and r["id"] in keep:
                 state = "error"
             elif matched and r["id"] in keep:
@@ -139,7 +156,7 @@ def repo_page(request: Request, repo_id: int):
             items.append({**dict(a), "matched": matched, "state": state, "link": link})
         rows.append({**dict(r), "kept": r["id"] in keep, "assets": items})
     return templates.TemplateResponse(request, "repo.html", {
-        "repo": repo, "web": f"{repo['base_url']}/{repo['owner']}/{repo['name']}", "releases": rows, "has_patterns": bool(pats), "syncing": sync.is_pending(repo_id)})
+        "repo": repo, "web": repo_web(repo), "releases": rows, "has_patterns": bool(pats), "syncing": sync.is_pending(repo_id)})
 
 
 @app.post("/repo/{repo_id}/settings")
